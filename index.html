@@ -256,16 +256,25 @@ dialog.pop::backdrop { background: rgba(14, 15, 36, .55); backdrop-filter: blur(
         <label class="fl" for="aname">Your name</label>
         <input id="aname" autocomplete="name" maxlength="60">
       </div>
+      <div id="emailWrap">
       <label class="fl" for="aemail">Email</label>
       <input id="aemail" type="email" inputmode="email" autocomplete="email" autocapitalize="off" spellcheck="false">
-      <label class="fl" for="apass">Password</label>
-      <input id="apass" type="password" autocomplete="current-password" minlength="8">
+      </div>
+      <div id="passWrap">
+        <label class="fl" for="apass" id="apassLabel">Password</label>
+        <input id="apass" type="password" autocomplete="current-password" minlength="8">
+      </div>
+      <div id="pass2Wrap" hidden>
+        <label class="fl" for="apass2">Type the new password again</label>
+        <input id="apass2" type="password" autocomplete="new-password" minlength="8">
+      </div>
       <div id="upChecks" hidden>
         <label class="check"><input type="checkbox" id="aadult"><span>I am 18 or older</span></label>
         <label class="check"><input type="checkbox" id="aagree"><span>I agree to the <a href="privacy.html" target="_blank" rel="noopener">privacy note</a></span></label>
       </div>
       <p class="formmsg" id="authMsg" role="status"></p>
       <button type="button" class="primary" id="authGo">Sign in</button>
+      <p class="footlinks" style="margin-top:10px"><button type="button" class="ghost sm" id="forgotBtn">Forgot password?</button></p>
       <p class="hint">Your entries belong to your account only. Nobody else can read them.</p>
     </div>
     <p class="footlinks" style="margin-top:14px"><a href="privacy.html">Privacy note</a></p>
@@ -1180,6 +1189,8 @@ function parseSms(raw) {
     const type = h.get('type') || q.get('type');
     const err = h.get('error_code') || q.get('error_code') || h.get('error') || q.get('error');
     if (!type && !err) return null;
+    // A reset link must stay in the address until Supabase has read it, so don't clean it here.
+    if (!err && type === 'recovery') return 'recovery';
     history.replaceState(null, '', location.pathname);
     if (err) return 'error';
     if (type === 'signup' || type === 'email' || type === 'email_change') return 'confirmed';
@@ -1188,17 +1199,31 @@ function parseSms(raw) {
 
   /* ---------- auth ---------- */
   let mode = 'in';
+  let recovering = landing === 'recovery'; // true while the person is choosing a new password
   function setMode(m) {
     mode = m;
-    $('tabIn').setAttribute('aria-selected', String(m === 'in'));
+    $('tabIn').setAttribute('aria-selected', String(m === 'in' || m === 'forgot'));
     $('tabUp').setAttribute('aria-selected', String(m === 'up'));
-    $('authGo').textContent = m === 'in' ? 'Sign in' : 'Create account';
-    $('authLead').textContent = m === 'in' ? 'Sign in to see your expenses and balance.' : 'Make an account. Choose a password with at least 8 characters.';
+    $('tabIn').parentNode.hidden = m === 'reset';
+    $('authGo').textContent = { in: 'Sign in', up: 'Create account', forgot: 'Send reset link', reset: 'Save new password' }[m];
+    $('authLead').textContent = {
+      in: 'Sign in to see your expenses and balance.',
+      up: 'Make an account. Choose a password with at least 8 characters.',
+      forgot: 'Enter your email. We will send you a link to set a new password.',
+      reset: 'Choose a new password with at least 8 characters.'
+    }[m];
     $('apass').setAttribute('autocomplete', m === 'in' ? 'current-password' : 'new-password');
-    $('authMsg').textContent = '';
+    $('apassLabel').textContent = m === 'reset' ? 'New password' : 'Password';
+    $('authMsg').textContent = ''; $('authMsg').style.color = '';
+    $('emailWrap').hidden = m === 'reset';
+    $('passWrap').hidden = m === 'forgot';
+    $('pass2Wrap').hidden = m !== 'reset';
+    $('forgotBtn').hidden = m === 'up' || m === 'reset';
+    $('forgotBtn').textContent = m === 'forgot' ? 'Back to sign in' : 'Forgot password?';
     $('nameWrap').hidden = m !== 'up';
     $('upChecks').hidden = m !== 'up';
   }
+  $('forgotBtn').addEventListener('click', function () { authNote(''); $('apass').value = ''; setMode(mode === 'forgot' ? 'in' : 'forgot'); });
   $('tabIn').addEventListener('click', function () { setMode('in'); });
   $('tabUp').addEventListener('click', function () { setMode('up'); });
   function authError(e) {
@@ -1216,8 +1241,10 @@ function parseSms(raw) {
     const email = $('aemail').value.trim();
     const password = $('apass').value;
     const msg = $('authMsg');
-    msg.textContent = '';
+    msg.textContent = ''; msg.style.color = '';
+    if (mode === 'reset') return saveNewPassword(password);
     if (!/^\S+@\S+\.\S+$/.test(email)) { msg.textContent = 'Enter a valid email.'; return; }
+    if (mode === 'forgot') return sendReset(email);
     if (password.length < 8) { msg.textContent = 'Password needs at least 8 characters.'; return; }
     $('authGo').disabled = true;
     try {
@@ -1245,8 +1272,47 @@ function parseSms(raw) {
     } catch (e) { msg.style.color = ''; msg.textContent = authError(e); }
     finally { $('authGo').disabled = false; }
   }
+  async function sendReset(email) {
+    const msg = $('authMsg');
+    $('authGo').disabled = true;
+    try {
+      const appUrl = location.origin + location.pathname.replace(/index\.html$/, '');
+      const r = await sb.auth.resetPasswordForEmail(email, { redirectTo: appUrl });
+      if (r.error) throw r.error;
+      msg.style.color = 'var(--mute)';
+      msg.textContent = 'If ' + email + ' has an account, a reset link is on its way. Check spam too.';
+    } catch (e) {
+      const m = (e && e.message) || '';
+      msg.textContent = /rate limit|too many|seconds|only request this/i.test(m) ? 'Too many tries. Wait a while and try again.'
+        : /fetch|network/i.test(m) ? friendlyNet() : 'Could not send the email. Try again later.';
+    } finally { $('authGo').disabled = false; }
+  }
+  async function saveNewPassword(password) {
+    const msg = $('authMsg');
+    if (password.length < 8) { msg.textContent = 'Password needs at least 8 characters.'; return; }
+    if (password !== $('apass2').value) { msg.textContent = 'The two passwords do not match.'; return; }
+    $('authGo').disabled = true;
+    try {
+      const r = await sb.auth.updateUser({ password: password });
+      if (r.error) throw r.error;
+      recovering = false;
+      $('apass').value = ''; $('apass2').value = '';
+      history.replaceState(null, '', location.pathname);
+      try { await sb.auth.signOut(); } catch (e) { /* the password is already saved */ }
+      state.user = null;
+      route();
+      setMode('in');
+      authNote('Password changed ✅ Sign in with your new password.', 'ok');
+    } catch (e) {
+      const m = (e && e.message) || '';
+      msg.textContent = /different from the old/i.test(m) ? 'Choose a password you have not used before.'
+        : /session/i.test(m) ? 'This link has expired. Reload the page and ask for a new one.'
+        : /password/i.test(m) ? 'Choose a stronger password (at least 8 characters).'
+        : /fetch|network/i.test(m) ? friendlyNet() : 'Could not save the password. Try again.';
+    } finally { $('authGo').disabled = false; }
+  }
   $('authGo').addEventListener('click', authGo);
-  [$('aemail'), $('apass')].forEach(function (i) { i.addEventListener('keydown', function (e) { if (e.key === 'Enter') authGo(); }); });
+  [$('aemail'), $('apass'), $('apass2')].forEach(function (i) { i.addEventListener('keydown', function (e) { if (e.key === 'Enter') authGo(); }); });
   $('signOut').addEventListener('click', async function () { await sb.auth.signOut(); });
 
   function showApp() {
@@ -1256,6 +1322,11 @@ function parseSms(raw) {
     touchSeen();
   }
   async function route() {
+    if (recovering && state.user) {
+      $('authView').hidden = false; $('appView').hidden = true; $('consentView').hidden = true;
+      authNote(''); setMode('reset');
+      return;
+    }
     const signedIn = !!state.user;
     $('authView').hidden = signedIn;
     $('appView').hidden = true;
@@ -1300,9 +1371,11 @@ function parseSms(raw) {
     sb = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
     sb.auth.onAuthStateChange(function (event, session) {
       const was = state.user ? state.user.id : null;
+      const startReset = event === 'PASSWORD_RECOVERY';
+      if (startReset) recovering = true;
       state.user = session ? session.user : null;
       const now = state.user ? state.user.id : null;
-      if (was !== now) route();
+      if (was !== now || startReset) route();
     });
     if (landing === 'confirmed') {
       // The email is confirmed on the server already. Show Sign in instead of logging in from the link.
@@ -1317,10 +1390,15 @@ function parseSms(raw) {
       const r = await sb.auth.getSession();
       state.user = r.data && r.data.session ? r.data.session.user : null;
     } catch (e) { state.user = null; }
+    if (!state.user) recovering = false;
     route();
+    if (landing === 'recovery' && !state.user) {
+      setMode('forgot');
+      authNote('That reset link did not work. Ask for a new one.', 'warn');
+    }
     if (landing === 'error' && !state.user) {
       setMode('in');
-      authNote('That link was already used or has expired. If you already tapped it once, your email is confirmed: just sign in.', 'warn');
+      authNote('That link was already used or has expired. For a password reset, tap "Forgot password?" to get a new one. If you were confirming your email, just sign in.', 'warn');
     }
     startTimers();
   }
